@@ -47,6 +47,8 @@ const state = {
   achievementRenderToken: 0,
   selfCompareRows: [],
   selfCompareRenderToken: 0,
+  comebackRenderToken: 0,
+  comebackSaving: false,
   staleRecommendationRenderToken: 0,
   historyCollecting: false,
   historyStopRequested: false,
@@ -493,6 +495,7 @@ const achievementAutoSelectButton = document.querySelector("#achievementAutoSele
 const achievementSelectionSummary = document.querySelector("#achievementSelectionSummary");
 const achievementList = document.querySelector("#achievementList");
 const selfComparePanel = document.querySelector("#selfComparePanel");
+const comebackPanel = document.querySelector("#comebackPanel");
 const selfCompareStatus = document.querySelector("#selfCompareStatus");
 const selfCompareStart = document.querySelector("#selfCompareStart");
 const selfCompareEnd = document.querySelector("#selfCompareEnd");
@@ -1094,6 +1097,7 @@ function initFloorSelectors() {
 }
 
 function wireEvents() {
+  wireComeback();
   refreshButton.addEventListener("click", () => refresh(false));
   fullRefreshButton.addEventListener("click", () => {
     if (confirm("캐시를 무시하고 전체 기록을 다시 불러올까요?")) refresh(true);
@@ -3596,7 +3600,7 @@ function setBusy(isBusy, text = "") {
 }
 
 function render() {
-  if (!state.payload && viewSelect.value !== "nicknameManager") return;
+  if (!state.payload && !["nicknameManager", "comeback"].includes(viewSelect.value)) return;
   renderActiveView();
   if (!state.payload) return;
   const sync = state.payload.sync || {};
@@ -3614,6 +3618,7 @@ function renderActiveView() {
   const isHistory = viewSelect.value === "history";
   const isAchievements = viewSelect.value === "achievements";
   const isSelfCompare = viewSelect.value === "selfCompare";
+  const isComeback = viewSelect.value === "comeback";
   const isTags = viewSelect.value === "tags";
   const isHangyTags = viewSelect.value === "hangyTags";
   const isHangyRawTags = viewSelect.value === "hangyRawTags";
@@ -3632,6 +3637,7 @@ function renderActiveView() {
     [historyPanel, !isHistory],
     [achievementPanel, !isAchievements],
     [selfComparePanel, !isSelfCompare],
+    [comebackPanel, !isComeback],
     [tagsPanel, !isTags],
     [hangyTagsPanel, !isHangyTags],
     [hangyRawTagsPanel, !isHangyRawTags],
@@ -3644,7 +3650,7 @@ function renderActiveView() {
     [nicknameManagerPanel, !isNicknameManager],
     [testNotesPanel, !isTestNotes],
     [overviewPanel, !isOverview],
-    [tableSection, isChart || isOverview || isDebug || isReadme || isNicknameManager || isTestNotes || isTags || isHangyTags || isHangyRawTags || isAchievements || isGrowthGuide || isFloorAnalysis || isStaleRecommendations || isLogPowerCalculator],
+    [tableSection, isChart || isOverview || isDebug || isReadme || isNicknameManager || isTestNotes || isTags || isHangyTags || isHangyRawTags || isAchievements || isGrowthGuide || isFloorAnalysis || isStaleRecommendations || isLogPowerCalculator || isComeback],
   ].forEach(([element, hidden]) => {
     if (element) element.hidden = hidden;
   });
@@ -3662,6 +3668,7 @@ function renderActiveView() {
     renderAchievementView();
   }
   else if (isSelfCompare) renderSelfCompareView();
+  else if (isComeback) void renderComeback();
   else if (isTags) renderTagsView();
   else if (isHangyTags) {
     refreshHangyTargetsFromCachedCatalog();
@@ -4825,6 +4832,156 @@ function getSelfCompareRange() {
   let end = selfCompareEnd.value ? new Date(selfCompareEnd.value).getTime() : Infinity;
   if (start > end) [start, end] = [end, start];
   return { start, end };
+}
+
+function wireComeback() {
+  const control = (name) => document.getElementById(`comeback${name}`);
+  const updateRange = () => {
+    const values = control("Mode").value === "floor" ? floorLabels : Array.from({ length: 15 }, (_, index) => index + 1);
+    const options = values.map((value) => `<option value="${value}">${value}</option>`).join("");
+    control("Min").innerHTML = options;
+    control("Max").innerHTML = options;
+    control("Max").value = values.at(-1);
+  };
+  updateRange();
+  control("Mode").addEventListener("change", () => {
+    updateRange();
+    void renderComeback();
+  });
+  for (const name of ["Button", "Min", "Max", "Filter"]) {
+    control(name).addEventListener("change", () => void renderComeback());
+  }
+  control("Capture").addEventListener("click", () => void saveComebackBaseline());
+  control("Restore").addEventListener("click", () => void saveComebackBaseline(control("Date").value));
+  control("Table").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-comeback-key]");
+    if (button) void toggleComebackPerfect(button.dataset.comebackKey);
+  });
+}
+
+function comebackStorageKey(payload) {
+  return `comeback:${cacheKey(payload.nickname || getCurrentNickname())}`;
+}
+
+async function saveComebackBaseline(date) {
+  const payload = state.payload;
+  if (!payload || state.comebackSaving) return;
+  const status = document.getElementById("comebackStatus");
+  const time = date === undefined ? Date.now() : new Date(date).getTime();
+  if (!Number.isFinite(time) || time > Date.now()) {
+    status.textContent = "현재보다 이전의 기준 시점을 선택하세요.";
+    return;
+  }
+  const key = comebackStorageKey(payload);
+  const nickname = payload.nickname || getCurrentNickname();
+  state.comebackSaving = true;
+  try {
+    const existing = await loadSharedData(key);
+    const records = date === undefined ? payload.records || [] : buildHistoricalSnapshotRecords(payload, await loadRecordHistories(nickname), time);
+    const rows = records.filter((row) => row.score != null && row.score !== "" && Number.isFinite(Number(row.score)))
+      .map(({ title, button, name, pattern, level, score, floor, floorName }) => ({ title, button, name, pattern, level, score: Number(score), floor, floorName }));
+    if (state.payload !== payload) return;
+    if (!rows.length) {
+      status.textContent = date === undefined ? "저장할 기록이 없습니다." : "이 시점까지 수집된 히스토리 기록이 없습니다.";
+      return;
+    }
+    const note = date === undefined ? "현재 기록" : "수집된 히스토리에서 복원한 기록";
+    if (!confirm(`${note} ${rows.length}개를 복귀 기준으로 저장할까요?${existing ? " 기존 기준과 수동 완료 표시가 교체됩니다." : ""}`)) return;
+    await saveSharedData(key, { time, rows, manualDone: [], historical: date !== undefined });
+    await renderComeback();
+  } catch (error) {
+    if (state.payload === payload) status.textContent = `기준 저장 오류: ${error.message || error}`;
+  } finally {
+    state.comebackSaving = false;
+  }
+}
+
+async function toggleComebackPerfect(recordId) {
+  const payload = state.payload;
+  if (!payload || state.comebackSaving) return;
+  const key = comebackStorageKey(payload);
+  state.comebackSaving = true;
+  try {
+    const baseline = await loadSharedData(key);
+    if (!baseline?.rows.some((row) => row.score === 100 && recordKey(row) === recordId)) return;
+    const done = new Set(baseline.manualDone || []);
+    if (done.has(recordId)) done.delete(recordId);
+    else done.add(recordId);
+    await saveSharedData(key, { ...baseline, manualDone: [...done] });
+    await renderComeback();
+  } catch (error) {
+    if (state.payload === payload) document.getElementById("comebackStatus").textContent = `완료 저장 오류: ${error.message || error}`;
+  } finally {
+    state.comebackSaving = false;
+  }
+}
+
+function comebackRecordStatus(baselineScore, currentScore, manualDone) {
+  if (baselineScore === 100) return manualDone;
+  return currentScore != null && currentScore !== "" && Number(currentScore) > baselineScore;
+}
+
+async function renderComeback() {
+  if (viewSelect.value !== "comeback") return;
+  const payload = state.payload;
+  const token = ++state.comebackRenderToken;
+  const control = (name) => document.getElementById(`comeback${name}`);
+  const active = () => token === state.comebackRenderToken && state.payload === payload && viewSelect.value === "comeback";
+  control("Table").replaceChildren();
+  control("Capture").disabled = !payload;
+  control("Restore").disabled = !payload;
+  if (!payload) {
+    control("Status").textContent = "먼저 닉네임의 기록을 불러오세요.";
+    return;
+  }
+  control("Status").textContent = "복귀 기준을 불러오는 중입니다.";
+  try {
+    const baseline = await loadSharedData(comebackStorageKey(payload));
+    if (!active()) return;
+    if (!baseline?.rows.length) {
+      control("Status").textContent = "현재 기록 또는 과거 시점을 복귀 기준으로 저장하세요.";
+      return;
+    }
+    const currentByKey = new Map((payload.records || []).map((row) => [recordKey(row), row]));
+    const manualDone = new Set(baseline.manualDone || []);
+    const useFloor = control("Mode").value === "floor";
+    const difficulty = (row) => useFloor ? floorIndex(getFloorLabel(row)) : Number(row.level);
+    const toDifficulty = useFloor ? floorIndex : Number;
+    const ends = [toDifficulty(control("Min").value), toDifficulty(control("Max").value)];
+    const min = Math.min(...ends);
+    const max = Math.max(...ends);
+    const isFullRange = min === (useFloor ? 0 : 1) && max === (useFloor ? floorLabels.length - 1 : 15);
+    const rows = baseline.rows.map((row) => {
+      const key = recordKey(row);
+      const current = currentByKey.get(key);
+      const meta = current || row;
+      return { row, key, meta, current, done: comebackRecordStatus(row.score, current?.score, manualDone.has(key)) };
+    });
+    const doneCount = (items) => items.filter((item) => item.done).length;
+    const scoped = rows.filter(({ meta }) => {
+      if (control("Button").value && String(meta.button) !== control("Button").value) return false;
+      const value = difficulty(meta);
+      if (!Number.isFinite(value) || (useFloor ? value < 0 : value < 1)) {
+        return isFullRange;
+      }
+      return value >= min && value <= max;
+    });
+    const totalDone = doneCount(rows);
+    const source = baseline.historical ? "히스토리 복원분" : "현재 기록 저장분";
+    control("Status").textContent = `기준 ${formatDate(new Date(baseline.time).toISOString())} · ${source} · 전체 ${totalDone}/${rows.length} · 선택 범위 ${doneCount(scoped)}/${scoped.length}${totalDone === rows.length ? " · 복귀 완료!" : ""}`;
+    const filter = control("Filter").value;
+    const visible = scoped.filter(({ done }) => !filter || done === (filter === "done"))
+      .sort((a, b) => Number(a.done) - Number(b.done) || difficulty(b.meta) - difficulty(a.meta) || compare(a.meta.name, b.meta.name));
+    control("Table").innerHTML = visible.length
+      ? `<thead><tr><th>버튼</th><th>곡명</th><th>패턴</th><th>Level</th><th>Floor</th><th>기준 Score</th><th>현재 Score</th><th>상태</th></tr></thead><tbody>${visible.map(({ row, key, meta, current, done }) => {
+        const status = done ? "완료" : row.score === 100 ? "수동 확인" : "도전 중";
+        const action = row.score === 100 ? ` <button type="button" class="compactButton" data-comeback-key="${escapeHtml(key)}">${done ? "취소" : "완료 처리"}</button>` : "";
+        return `<tr><td>${escapeHtml(meta.button)}B</td><td class="nameCell">${escapeHtml(meta.name)}</td><td>${escapeHtml(meta.pattern)}</td><td>${escapeHtml(meta.level)}</td><td>${escapeHtml(getFloorLabel(meta) || "-")}</td><td class="num">${formatValue(row.score, "score")}</td><td class="num">${current ? formatValue(current.score, "score") : "-"}</td><td>${status}${action}</td></tr>`;
+      }).join("")}</tbody>`
+      : '<tbody><tr><td class="empty">조건에 맞는 기록이 없습니다.</td></tr></tbody>';
+  } catch (error) {
+    if (active()) control("Status").textContent = `복귀 기록 조회 오류: ${error.message || error}`;
+  }
 }
 
 function latestHistoryEventAt(entry, time) {
