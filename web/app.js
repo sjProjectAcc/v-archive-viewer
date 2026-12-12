@@ -676,6 +676,7 @@ const recordsOnlyEls = document.querySelectorAll(".recordsOnly");
 const compareNicknameInput = document.querySelector("#compareNicknameInput");
 const compareNicknameOptions = document.querySelector("#compareNicknameOptions");
 const compareLoadButton = document.querySelector("#compareLoadButton");
+const compareRefreshButton = document.querySelector("#compareRefreshButton");
 const compareHistoryTime = document.querySelector("#compareHistoryTime");
 const compareHistoryNowButton = document.querySelector("#compareHistoryNowButton");
 const compareModeSelect = document.querySelector("#compareModeSelect");
@@ -1149,6 +1150,7 @@ function wireEvents() {
   localBackupImportButton.addEventListener("click", () => localBackupFileInput.click());
   localBackupFileInput.addEventListener("change", () => void importLocalBackup(localBackupFileInput.files?.[0]));
   compareLoadButton.addEventListener("click", () => loadComparison(false));
+  compareRefreshButton.addEventListener("click", () => loadComparison(true));
   compareNicknameInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") loadComparison(false);
   });
@@ -3041,7 +3043,7 @@ async function refresh(full) {
   }
 }
 
-async function loadComparison(full = false) {
+async function loadComparison(forceRefresh = false) {
   const compareNickname = compareNicknameInput.value.trim();
   if (!compareNickname) {
     statusText.textContent = "비교 닉네임을 입력해 주세요.";
@@ -3051,15 +3053,21 @@ async function loadComparison(full = false) {
   saveSettings();
   setBusy(true, `비교 기록 불러오는 중: ${compareNickname}`);
   try {
-    state.comparePayload = full
-      ? await fetchArchive(compareNickname, true)
-      : await loadCachedPayload(compareNickname).catch(() => fetchArchive(compareNickname, false));
+    state.comparePayload = forceRefresh
+      ? await fetchArchive(compareNickname, false, true)
+      : await loadCachedPayload(compareNickname).then((cached) => {
+        const missingStats = BUTTONS.some((button) => !cached.tiers.some((row) => Number(row.button) === button)
+          || !cached.djClasses.some((row) => Number(row.button) === button));
+        return missingStats ? fetchArchive(compareNickname, false, true) : cached;
+      }, () => fetchArchive(compareNickname, false));
     await refreshCompareHistoricalState();
     applyPendingSharedCompareExclusions();
     viewSelect.value = "compare";
     state.view = "compare";
     saveSettings();
     render();
+    const errors = state.comparePayload.errors || [];
+    if (errors.length) statusText.textContent = `${compareNickname} 비교 · 불러오기 오류 ${errors.length}건 (${[...new Set(errors.map((error) => error.category))].join(", ")})`;
   } catch (error) {
     statusText.textContent = `비교 오류: ${error.message}`;
     try {
@@ -3078,7 +3086,7 @@ async function loadComparison(full = false) {
   }
 }
 
-async function fetchArchive(nickname, forceFullRefresh = false) {
+async function fetchArchive(nickname, forceFullRefresh = false, refreshStats = false) {
   const cache = await loadProfileCache(nickname);
   const cachedRecords = Array.isArray(cache.records) ? cache.records : [];
   const cachedTiers = Array.isArray(cache.tiers) ? cache.tiers : [];
@@ -3113,15 +3121,15 @@ async function fetchArchive(nickname, forceFullRefresh = false) {
   const { records: recordUpdates, errors: recordErrors } = recordResult;
   const mergedRecords = forceFullRefresh && !recordErrors.length ? recordUpdates : mergeRecords(cachedRecords, recordUpdates);
   const { records, changedRecords: catalogAdjustedRecords } = applySongCatalogToRecords(mergedRecords, catalogSongs);
-  const statsNeeded = forceFullRefresh || !cachedTiers.length || !cachedDjClasses.length || recordUpdates.length > 0 || !since;
+  const statsNeeded = refreshStats || forceFullRefresh || !cachedTiers.length || !cachedDjClasses.length || recordUpdates.length > 0 || !since;
   let tiers = cachedTiers;
   let djClasses = cachedDjClasses;
   let statsErrors = [];
 
   if (statsNeeded) {
     const stats = await fetchStats(nickname);
-    tiers = stats.tiers;
-    djClasses = stats.djClasses;
+    tiers = mergeButtonStats(cachedTiers, stats.tiers);
+    djClasses = mergeButtonStats(cachedDjClasses, stats.djClasses);
     statsErrors = stats.errors;
   }
 
@@ -3144,7 +3152,7 @@ async function fetchArchive(nickname, forceFullRefresh = false) {
   } else if (catalogAdjustedRecords > 0) {
     cache.records = records;
   }
-  if (!statsErrors.length && statsNeeded) {
+  if (statsNeeded) {
     cache.tiers = tiers;
     cache.djClasses = djClasses;
   }
@@ -3220,6 +3228,10 @@ async function fetchStats(nickname) {
     await delay(150);
   }
   return { tiers, djClasses, errors };
+}
+
+function mergeButtonStats(cached, fetched) {
+  return [...new Map([...cached, ...fetched].map((row) => [Number(row.button), row])).values()];
 }
 
 async function requestJson(path, query = null) {
@@ -3595,6 +3607,7 @@ function setBusy(isBusy, text = "") {
   nicknameApplyButton.disabled = isBusy;
   nicknameInput.disabled = isBusy;
   compareLoadButton.disabled = isBusy;
+  compareRefreshButton.disabled = isBusy;
   compareNicknameInput.disabled = isBusy;
   if (isBusy) statusText.textContent = text;
 }
@@ -5623,7 +5636,7 @@ function getDjPowerHistorySeriesCacheKey(entries, payload = state.payload) {
   const history = entries.map((entry) => `${entry.id}|${entry.sourceUpdatedAt || ""}|${(entry.history || []).map((event) => `${event.ymdt}:${event.score}`).join(",")}`).sort().join(";");
   const releases = Object.entries(state.djPowerHistoryReleaseAtByTitle).sort(([a], [b]) => compare(a, b)).map(([title, time]) => `${title}:${time}`).join(",");
   return hashDjPowerHistoryCacheKey([
-    "v10",
+    "v11",
     buttonFilter.value,
     patternFilter.value,
     state.djPowerHistoryCatalogUpdatedAt,
@@ -5905,7 +5918,7 @@ function getCurrentDjPowerByRecordKey(payload = state.payload) {
   for (const record of payload?.records || []) {
     const value = Number(record.djpower);
     const score = Number(record.score);
-    if (Number.isFinite(value) && Number.isFinite(score)) {
+    if (record.djpower != null && record.djpower !== "" && Number.isFinite(value) && Number.isFinite(score)) {
       values.set(recordKey(record), { score, value });
     }
   }
@@ -5960,7 +5973,7 @@ function buildDjPowerHistorySeries(entries, payload = state.payload) {
   const snapshotRecords = (payload?.records || []).flatMap((record) => {
     const button = Number(record.button);
     if (!series.has(button) || (selectedPattern && record.pattern !== selectedPattern)) return [];
-    const fallbackMax = maxDjPowerForPattern(record.pattern, record.level);
+    const fallbackMax = rawDjPowerMaximum(record);
     const hasRawDjPower = record.djpower !== null && record.djpower !== undefined && record.djpower !== "" && Number.isFinite(Number(record.djpower));
     const rawValue = hasRawDjPower
       ? Number(record.djpower)
@@ -7783,6 +7796,8 @@ function renderCompareProfileSummary() {
       ${renderCompareProfileRow(historical ? "LogPower (과거)" : "LogPower", mineLogPower.toFixed(2), otherLogPower.toFixed(2))}
       ${renderCompareLogPowerRatio(mineLogPower, otherLogPower)}
       ${renderCompareProfileRow(historical ? "DJClass (현재)" : "DJClass", formatDjClassLabel(mineClass), formatDjClassLabel(otherClass))}
+      ${renderCompareProfileRow(historical ? "DJPower (현재)" : "DJPower", formatDjPowerProfile(mineClass, state.payload.records, button), formatDjPowerProfile(otherClass, state.comparePayload.records, button))}
+      ${renderCompareProfileRow("DJPower 원점수 (현재)", formatProfileNumber(mineClass?.djPowerSum ?? NaN), formatProfileNumber(otherClass?.djPowerSum ?? NaN))}
       ${renderCompareProfileRow(historical ? "Tier (현재)" : "Tier", formatTierLabel(mineTier), formatTierLabel(otherTier))}
     </article>`;
   }).join("");
@@ -7806,9 +7821,18 @@ function renderCompareLogPowerRatio(mineLogPower, otherLogPower) {
 }
 
 function formatDjClassLabel(row) {
-  if (!row) return "-";
-  const power = Number.isFinite(Number(row.djPowerSum)) ? Number(row.djPowerSum).toFixed(2) : "-";
-  return `${row.djClass || "-"} · ${power}`;
+  return row?.djClass || "-";
+}
+
+function formatDjPowerProfile(row, records, button) {
+  const official = Number(row?.djPowerConversion);
+  if (row?.djPowerConversion != null && row.djPowerConversion !== "" && Number.isFinite(official)) {
+    return `${official.toFixed(2)} (공식)`;
+  }
+  const top = buildDjPowerTop100Rows(records || [], button);
+  if (!top.length) return "-";
+  const total = top.reduce((sum, item) => sum + item.normalizedDjPower, 0);
+  return `${total.toFixed(2)} (계산)`;
 }
 
 function formatTierLabel(row) {
@@ -9001,8 +9025,7 @@ function requiredScoreForPoint(target, maxRating, maxCombo) {
   return Math.min(100, Math.ceil((high - 1e-9) * 100) / 100);
 }
 
-function buildDjPowerTop100Rows(records) {
-  const selectedButton = buttonFilter.value;
+function buildDjPowerTop100Rows(records, selectedButton = buttonFilter.value) {
   const buttons = selectedButton ? [selectedButton] : ["4", "5", "6", "8"];
   return buttons.flatMap((button) => {
     const scale = getDjPowerTop100Scale(button);
@@ -9017,15 +9040,19 @@ function buildDjPowerTop100Rows(records) {
 }
 
 function isNewTabRecord(row) {
-  return state.songNewTabByTitle?.[String(row?.title)] === true || row?.newTab === true;
+  return (state.songNewTabByTitle?.[String(row?.title)] ?? row?.newTab) === true;
+}
+
+function rawDjPowerMaximum(row) {
+  const maximum = Number(row.maxDjpower);
+  return row.maxDjpower != null && row.maxDjpower !== "" && Number.isFinite(maximum)
+    ? maximum : maxDjPowerForPattern(row.pattern, row.level);
 }
 
 function buildDjPowerGroupRows(records, group, limit, multiplier) {
   return records.map((row) => {
-    const fallbackMax = maxDjPowerForPattern(row.pattern, row.level);
-    const hasRawMax = row.maxDjpower !== null && row.maxDjpower !== undefined && row.maxDjpower !== "" && Number.isFinite(Number(row.maxDjpower));
-    const rawMaxDjPower = hasRawMax ? Number(row.maxDjpower) : fallbackMax;
-    const fallbackDjPower = djPowerScoreRatio(Number(row.score)) * fallbackMax;
+    const rawMaxDjPower = rawDjPowerMaximum(row);
+    const fallbackDjPower = djPowerScoreRatio(Number(row.score)) * rawMaxDjPower;
     const hasRaw = row.djpower !== null && row.djpower !== undefined && row.djpower !== "" && Number.isFinite(Number(row.djpower));
     const rawDjPower = hasRaw ? Number(row.djpower) : fallbackDjPower;
     return {
@@ -9130,6 +9157,7 @@ function renderDjPowerTop100Summary(rows) {
       <span>${button}B DJPower TOP100</span>
       <strong>${total.toFixed(2)} / ${DJPOWER_TARGET_TOP100_MAX.toLocaleString()}</strong>
       <small>베이직 ${basic.toFixed(2)} (${basicRows.length}/70) · 뉴탭 ${newTotal.toFixed(2)} (${newRows.length}/30)</small>
+      <small>공식 ${formatProfileNumber(state.payload.djClasses?.find((row) => String(row.button) === button)?.djPowerConversion)} · 위 합계는 표시 조건 기준</small>
     </div>`;
   }).join("");
   tableSummary.hidden = false;
